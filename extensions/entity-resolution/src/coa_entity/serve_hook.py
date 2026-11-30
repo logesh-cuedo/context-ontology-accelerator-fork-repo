@@ -39,41 +39,65 @@ logger = structlog.get_logger(__name__)
 
 STEP_ID = "t2.entity.resolve"
 TIME_STEP_ID = "t2.time.resolve"
+# How many recent turns to show the SQL writer. Matches the resolver's own history
+# window, so the two steps reason over the same stretch of conversation.
+_FOLLOW_UP_TURNS = 3
 _CONFIG_TTL_S = 300.0
 _POINTER_TTL_S = 60.0
 
 
 def _follow_up_block(history: list[dict[str, str]] | None) -> str:
-    """What the previous turn asked and answered, for a question that continues it.
+    """The recent questions and the columns each was answered with.
 
     Tier 2 is given the question alone. A follow-up is written as the remainder of a
     sentence — "and its roce?", "same for FY24" — so on its own it reads as a thin or
     partial request, and the writer filled the gap from the only thing it could see:
-    it reproduced the previous answer, or answered both at once. Naming the previous
-    question and the columns it returned says which part is already done, so the
-    answer is the part that is not.
+    it reproduced the previous answer, or answered both at once. Naming what has
+    already been asked and answered says which part is done, so the answer is the
+    part that is not.
 
-    Only what is needed to draw that line: the question's words and its column
-    headings, not its rows.
+    Several turns, not one: a question can continue the turn before last ("and the
+    first company you showed me"), and one turn alone cannot show whether the answer
+    has been yearly throughout or has just changed grain.
+
+    Only what is needed: each question's words and its column headings, never its rows.
     """
-    asked = [t for t in (history or []) if t.get("role") == "user"]
-    answered = [t for t in (history or []) if t.get("role") == "assistant"]
-    previous = str(asked[-1].get("content") or "").strip() if asked else ""
-    columns = answered[-1].get("answered_columns") if answered else None
-    if not previous:
+    turns: list[tuple[str, list[str]]] = []
+    for turn in history or []:
+        role = turn.get("role")
+        if role == "user":
+            if asked := str(turn.get("content") or "").strip():
+                turns.append((asked[:300], []))
+        elif role == "assistant" and turns:
+            columns = turn.get("answered_columns")
+            if isinstance(columns, list):
+                turns[-1][1].extend(str(c) for c in columns)
+    if not turns:
         return ""
-    lines = [
-        "## This question continues the previous one",
-        f'The previous question was: "{previous[:300]}"',
-    ]
-    if isinstance(columns, list) and columns:
-        lines.append(f"It was answered with these columns: {', '.join(str(c) for c in columns)}.")
+    lines = ["## What this conversation has already asked and answered"]
+    for position, (question, headings) in enumerate(turns[-_FOLLOW_UP_TURNS:], start=1):
+        lines.append(f'{position}. "{question}"')
+        if headings:
+            lines.append(f"   answered with: {', '.join(headings)}")
     lines.append(
-        "Answer only what THIS question asks. It is phrased as a continuation, which "
-        "makes it read as the earlier question repeated — it is not. Carry over the "
-        "entities and the period, and change the measure to the one asked for now. Do "
-        "not return the previous answer again, and do not answer both unless this "
-        "question asks to compare them."
+        "The last of these is the question this one continues, unless this one names "
+        "an earlier one. Answer only what THIS question asks: it is phrased as a "
+        "continuation, which makes it read as the earlier question repeated, and it is "
+        "not. Carry over what it does not restate — the entities, the period, any "
+        "threshold or ordering — and change only what it changes. Do not return an "
+        "earlier answer again, and do not answer two questions at once unless this one "
+        "asks to compare them."
+    )
+    lines.append(
+        "Answer at the same grain as those columns unless this question asks "
+        "otherwise. Column headings naming fiscal years (FY24, FY25) were answered "
+        "from a yearly table and headings naming quarters (Q3 FY25) from a quarterly "
+        "one, so a follow-up that says nothing about periods reads those headings to "
+        "know which table to use. Switching grain unasked is how a question about "
+        "three years comes back as twelve quarters: the same words mean different "
+        "spans on the two tables, and nothing in the question said to change. Change "
+        "grain only where this question does ask for it — naming a quarter, or asking "
+        "to break a year down."
     )
     return "\n".join(lines)
 
@@ -84,6 +108,9 @@ class Tier2Outcome:
 
     clarification: str = ""
     sql_context: str = ""
+    # The follow-up written so it stands on its own, for serve to run in place of the
+    # raw question. Empty when the question already did.
+    query: str = ""
 
 
 class EntityHook:
@@ -177,9 +204,17 @@ class EntityHook:
         if resolution.needs_clarification:
             return Tier2Outcome(clarification=resolution.clarification), step
         sections = [resolved_block(resolution, config) or fallback_rules(config)]
-        if resolution.follows_up and (continues := _follow_up_block(history)):
+        if resolution.follows_up:
             detail["follows_up"] = True
-            sections.append(continues)
+            if resolution.standalone:
+                detail["standalone"] = resolution.standalone
+            # Sent whether or not the question was rewritten. The rewrite says what is
+            # being asked; it cannot say which table answered it last time, and that is
+            # the part a follow-up gets wrong — "last 3 years" means three rows on the
+            # yearly table and twelve on the quarterly one, so the same sentence changes
+            # meaning with a grain nobody asked to change.
+            if continues := _follow_up_block(history):
+                sections.append(continues)
         # The period, worked out here rather than left to the SQL writer. It is given the
         # question alone, so "that year" has nothing to resolve against and it counts back
         # from TODAY instead — FY26 for a conversation about FY25. The dates are arithmetic
@@ -201,7 +236,7 @@ class EntityHook:
                     sections.append(time_block(periods, config.time, excluded))
         except Exception:
             logger.warning("time_period_failed", namespace=namespace, exc_info=True)
-        return Tier2Outcome(sql_context="\n\n".join(s for s in sections if s)), step
+        return Tier2Outcome(sql_context="\n\n".join(s for s in sections if s), query=resolution.standalone), step
 
     def config_for(self, namespace: str) -> EntityConfig | None:
         """The namespace's entity config, cached for 5 minutes. None means the feature is off."""

@@ -322,6 +322,7 @@ class Orchestrator:
         ):
             # cuedo-ext: entity resolution — ask the user, or pass entity filters to SQL generation.
             tier2_options = options
+            tier2_query = query  # cuedo-ext: replaced by the rewritten follow-up, if any
             if self._entity_hook is not None:
                 ext = await self._entity_hook.before_tier2(
                     query, namespace, query_embedding, trace, model_id_override, conversation_history
@@ -333,8 +334,15 @@ class Orchestrator:
                     return self._entity_hook.clarification_response(ext.clarification, trace, meta)
                 if ext.sql_context:
                     tier2_options = {**options, "resolvedEntities": ext.sql_context}
+                # cuedo-ext: a follow-up, written so it stands on its own. Tier 2 is
+                # given the question and no conversation, so "make it more than 40%"
+                # arrived as a sentence about nothing; this is that sentence completed
+                # from the turn it continues. The user's own words are kept for the
+                # history, which is written from `query` further down.
+                if ext.query:
+                    tier2_query = ext.query
             strategy_result, tier2_sparql = await self._run_tier2(
-                query,
+                tier2_query,
                 namespace,
                 profile,
                 tier2_options,

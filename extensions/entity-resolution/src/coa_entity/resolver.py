@@ -96,6 +96,9 @@ class EntityResolution:
     # question alone, so it cannot tell "and its roce?" from a first question, and
     # answered the earlier one again; this is what tells it otherwise.
     follows_up: bool = False
+    # The question rewritten to stand on its own, when it leaned on an earlier turn.
+    # Empty whenever the question was already self-contained, or nothing was resolved.
+    standalone: str = ""
 
     @property
     def needs_clarification(self) -> bool:
@@ -444,7 +447,52 @@ def _selection_prompt(
             f"question settled a {'/'.join(k.type for k in kinds if k.is_group) or 'group'} "
             "and an earlier one settled companies, a bare follow-up means the recent one "
             "alone, unless the question names the earlier subject again.\n"
+            "\n"
         )
+    # Not gated on ``prior``: a question can continue an earlier one by its period or
+    # its threshold while naming no entity at all, and that is exactly the question
+    # the SQL writer cannot read on its own.
+    rewrite_rule = (
+        "### Write the follow-up out in full\n"
+        'A question that points back also needs "standalone": the same question with '
+        "what the user left unsaid filled in, so that it can be read on its own by "
+        "someone who was not here. The step that writes the SQL is exactly that "
+        "reader — it is handed the question and no conversation — so a follow-up "
+        "reaches it as a sentence about nothing and is answered by guesswork.\n"
+        "\n"
+        "Write it as the user would have asked it had they asked it first, in their "
+        "own words, with every part named: the entities, the measure, the period, "
+        "and whatever threshold, ranking or ordering still applies. A reader must "
+        "not need the earlier questions to know what is wanted.\n"
+        "\n"
+        "What it must NOT do:\n"
+        "- Do not answer it, or append its answer.\n"
+        "- Do not add a measure, filter, ranking or period nobody asked for. If the "
+        "conversation never fixed a period, the rewrite has none either — say "
+        "nothing rather than choose one.\n"
+        "- Do not drop a condition that still stands. A question that changes one "
+        "thing keeps everything else: moving a threshold leaves the measure, the "
+        "entities and the period as they were.\n"
+        "- Do not reuse the earlier measure when this question names its own. The "
+        "new measure replaces it; it is not asked alongside.\n"
+        "- Do not widen it. A question narrowing to some of the entities is about "
+        "those only, and the ones left out do not reappear.\n"
+        "\n"
+        "When to leave it EMPTY — leaving it empty is always safe, and guessing is "
+        "not:\n"
+        "- The question already stands alone: it names its own entities and reads "
+        "whole without the conversation. Say nothing, even where it follows a "
+        "related question.\n"
+        "- It asks something the conversation never settled, so filling it in would "
+        "mean inventing the part the user has not said.\n"
+        "- It changes the subject, or is a greeting, an aside or a remark rather "
+        "than a question about data.\n"
+        "- You are unsure which earlier question it continues. A rewrite built on "
+        "the wrong one is worse than none: the raw question is at least the user's, "
+        "while a confident wrong sentence is answered as though it were.\n"
+    )
+    if not history_block:
+        rewrite_rule = ""
     history_section = f"## This conversation so far\n{history_block}\n\n" if history_block else ""
     return (
         f"You resolve which named entities ({names}) a data question refers to.\n"
@@ -497,6 +545,7 @@ def _selection_prompt(
         "under the name the user asked for, and nothing on screen says so.\n\n"
         f"{group_rules}"
         f"{carry_over_rule}"
+        f"{rewrite_rule}"
         f"{clarification_rule}"
         "## Output — one JSON object, nothing else\n"
         "{\n"
@@ -513,6 +562,14 @@ def _selection_prompt(
         "asked again on the next turn\n"
         '    "bajaj": ["E1", "E2"], "reliance": ["E3", "E4"]\n'
         "  },\n"
+        '  "standalone": "..."                    // found, AND only when the question '
+        "leans on an earlier one: the same question written so it stands alone. Keep the "
+        "user's words and their measure; fill in ONLY what they left out — the entities, "
+        "and the period if they named none. State the measure and the period explicitly, "
+        "because the reader of this sentence has no conversation. Do not answer it, do "
+        "not add a measure or a filter they did not ask for, and do not carry over the "
+        "earlier question's measure when this one names its own. Leave empty when the "
+        "question already stands alone.\n"
         "}"
     )
 
@@ -748,10 +805,25 @@ def resolve_entities(
         # candidate the question names and the P entity it points back at. Ordered as
         # the model gave them, so "compare it with X" reads P first, X second.
         chosen = chosen_from(choice.get("chosen"))
-        # A P label is an entity carried from an earlier turn, so choosing one is the
-        # model saying this question continues that one.
+        # Kept only when there is a conversation for it to continue, and when it says
+        # more than the question did: a rewrite no longer than the question has either
+        # echoed it back or dropped part of it. The first question of a chat continues
+        # nothing, so a rewrite offered for one is discarded unread — the model is not
+        # asked for it there, but it volunteers one, and taking it marked an opening
+        # question as a follow-up.
+        rewritten = str(choice.get("standalone") or "").strip() if history_block else ""
+        if len(rewritten) <= len(query.strip()):
+            rewritten = ""
+        # Two ways a question can continue an earlier one, and it need do only one:
+        # reuse an entity already settled (a P label), or say so by needing the rewrite.
+        # Reusing an entity alone is too narrow — "for infosys" after a question about
+        # TCS carries that question's measure and period while naming a company of its
+        # own, so nothing is carried and yet everything but the company is. Judged by
+        # the carry alone it looked like a fresh question, and the turn that followed
+        # was answered from a different table at a different grain.
         picked_prior = {c.ident for c in prior} & {c.ident for c in chosen}
-        resolution = EntityResolution(status="found", chosen=chosen, follows_up=bool(picked_prior))
+        follows_up = bool(picked_prior) or bool(rewritten)
+        resolution = EntityResolution(status="found", chosen=chosen, follows_up=follows_up, standalone=rewritten)
         if not chosen:
             status = "not_found"  # "found" but no valid label: ask the user instead of guessing
     if status == "ambiguous":
